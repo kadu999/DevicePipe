@@ -95,11 +95,58 @@ static class SmokeTest
         }
         Check(stressOk, "200× interleaved GetPieceInfo calls keep stable results");
 
-        // ── Test 7: ported T-shape (stamp) recogniser ──
+        // ── Test 7: panel orientation applied in SerialPressureReader.UpdateData ──
+        var oriented = new SerialPressureReader(
+            new ProtocolConfig { RowCount = 2, ColCount = 2 }, BoardOrientation.Rotate90);
+        int[] orientedFrame = null;
+        oriented.OnFrame += (data, w, h) => orientedFrame = (int[])data.Clone();
+
+        UpdateFrame(oriented, new[] { 1, 2, 3, 4 });
+        Check(Ints(orientedFrame, 3, 1, 4, 2), "reader rotate90 → [3,1,4,2]");
+
+        oriented.Orientation = BoardOrientation.Mirror;
+        UpdateFrame(oriented, new[] { 1, 2, 3, 4 });
+        Check(Ints(orientedFrame, 2, 1, 4, 3), "switch to mirror → [2,1,4,3]");
+
+        oriented.Orientation = BoardOrientation.Identity;
+        var identityInput = new[] { 1, 2, 3, 4 };
+        int[] identityOutput = null;
+        oriented.OnFrame += (data, w, h) => identityOutput = data;
+        UpdateFrame(oriented, identityInput);
+        Check(ReferenceEquals(identityInput, identityOutput), "identity orientation is zero-copy");
+
+        bool rejectsNonSquare = false;
+        try
+        {
+            new SerialPressureReader(new ProtocolConfig { RowCount = 2, ColCount = 3 },
+                BoardOrientation.Rotate90);
+        }
+        catch (ArgumentException)
+        {
+            rejectsNonSquare = true;
+        }
+        Check(rejectsNonSquare, "rotate90 rejects a non-square panel");
+
+        // ── Test 8: ported T-shape (stamp) recogniser ──
         _failures += TShapeTest.Run();
 
         Console.WriteLine(_failures == 0 ? "ALL TESTS PASSED" : $"{_failures} TEST(S) FAILED");
         return _failures == 0 ? 0 : 1;
+    }
+
+    static void UpdateFrame(SerialPressureReader reader, int[] frame)
+    {
+        var method = typeof(SerialPressureReader).GetMethod(
+            "UpdateData", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        method.Invoke(reader, new object[] { frame });
+    }
+
+    static bool Ints(int[] actual, params int[] expected)
+    {
+        if (actual == null || actual.Length != expected.Length) return false;
+        for (int i = 0; i < expected.Length; i++)
+            if (actual[i] != expected[i]) return false;
+        return true;
     }
 
     static void PaintDisk(int[] data, int w, int cx, int cy, int r, int v)

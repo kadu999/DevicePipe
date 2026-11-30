@@ -3,6 +3,13 @@ using UnityEngine;
 
 namespace DevicePipe
 {
+    /// <summary>
+    /// Reads one pressure panel from a serial port.
+    ///
+    /// <para>Frames are published already oriented: <see cref="Orientation"/> is
+    /// applied in <c>UpdateData</c>, so <see cref="OnFrame"/> and every Get*Info()
+    /// result use upright coordinates. Identity is a zero-copy fast path.</para>
+    /// </summary>
     public class SerialPressureReader
     {
         public event System.Action<int[], int, int> OnFrame;
@@ -11,6 +18,8 @@ namespace DevicePipe
         SerialBridge _bridge;
         FrameDecoder _decoder;
         BitsPerSampleDetector _detector;
+        BoardOrientation _orientation;
+        int[] _sourceMap;
 
         int[] _data;
         PressureInfo[] _touches;
@@ -19,6 +28,26 @@ namespace DevicePipe
         readonly PieceTracker _pieceTracker = new PieceTracker();
 
         public bool IsOpen => _bridge != null && _bridge.IsOpen;
+
+        /// <summary>Current panel orientation. Setting it re-orients subsequent frames.</summary>
+        public BoardOrientation Orientation
+        {
+            get => _orientation;
+            set
+            {
+                if (value == _orientation) return;
+                // Build first so an invalid orientation leaves the reader unchanged.
+                var map = BoardOrientations.BuildMap(_config.RowCount, _config.ColCount, value);
+                _orientation = value;
+                _sourceMap = map;
+                // Cached data belongs to the previous coordinate frame.
+                _data = null;
+                _touches = null;
+                _solidPieces = null;
+                _tShapes = null;
+                _pieceTracker.Reset();
+            }
+        }
 
         public float FrameRate => _decoder?.FramesPerSecond ?? 0f;
         public float WireFrameRate => _decoder?.WireFrameRate ?? 0f;
@@ -32,6 +61,9 @@ namespace DevicePipe
             _decoder?.LastFrameLatency ?? (0, 0, 0, 0);
 
         public SerialPressureReader(int row, int col)
+            : this(row, col, BoardOrientation.Identity) { }
+
+        public SerialPressureReader(int row, int col, BoardOrientation orientation)
             : this(new ProtocolConfig
             {
                 HeaderHex = "A55A01",
@@ -41,11 +73,16 @@ namespace DevicePipe
                 RowCount = row,
                 ColCount = col,
                 SkipChecksum = true,
-            }) { }
+            }, orientation) { }
 
         public SerialPressureReader(ProtocolConfig config)
+            : this(config, BoardOrientation.Identity) { }
+
+        public SerialPressureReader(ProtocolConfig config, BoardOrientation orientation)
         {
+            if (config == null) throw new System.ArgumentNullException(nameof(config));
             _config = config;
+            Orientation = orientation;
         }
 
         public void Open(string portName = null, int baudRate = 460800)
@@ -104,6 +141,15 @@ namespace DevicePipe
 
         private void UpdateData(int[] data)
         {
+            if (_sourceMap != null && data != null)
+            {
+                if (data.Length == _sourceMap.Length)
+                    data = BoardOrientations.Apply(data, _sourceMap);
+                else
+                    Debug.LogWarning(
+                        $"[SerialPressureReader] 帧长度 {data.Length} 与朝向表 {_sourceMap.Length} 不一致，跳过旋转");
+            }
+
             _data = data;
             _touches = null;
             _solidPieces = null;

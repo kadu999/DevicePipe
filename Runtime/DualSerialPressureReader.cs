@@ -5,8 +5,9 @@ namespace DevicePipe
 {
     /// <summary>
     /// Wraps two SerialPressureReader instances into one merged pipeline.
-    /// When both boards are active, waits for both frames then merges side-by-side
-    /// (left + right) into a single (col*2 × row) array and fires OnFrame.
+    /// Each reader applies its own <see cref="BoardOrientation"/> before publishing,
+    /// so the merge only places upright frames side-by-side (left + right) into a
+    /// single (col*2 × row) array and fires OnFrame.
     /// When only one board is connected, the missing side is filled with zeros.
     /// </summary>
     public class DualSerialPressureReader
@@ -58,6 +59,18 @@ namespace DevicePipe
             set => _swapped = value;
         }
 
+        /// <summary>
+        /// Orientation of panel A. Applied by its <see cref="SerialPressureReader"/>,
+        /// so the merged frame is already upright. Set before <see cref="Open"/>.
+        /// </summary>
+        public BoardOrientation OrientationA = BoardOrientation.Identity;
+
+        /// <summary>
+        /// Orientation of panel B. Applied by its <see cref="SerialPressureReader"/>,
+        /// so the merged frame is already upright. Set before <see cref="Open"/>.
+        /// </summary>
+        public BoardOrientation OrientationB = BoardOrientation.Identity;
+
         public DualSerialPressureReader(int row, int col)
         {
             _row = row;
@@ -95,14 +108,18 @@ namespace DevicePipe
 
             if (!string.IsNullOrEmpty(resolvedA))
             {
-                _readerA = _config != null ? new SerialPressureReader(_config) : new SerialPressureReader(_row, _col);
+                _readerA = _config != null
+                    ? new SerialPressureReader(_config, OrientationA)
+                    : new SerialPressureReader(_row, _col, OrientationA);
                 _readerA.OnFrame += OnFrameA;
                 _readerA.Open(resolvedA, baudRate);
             }
 
             if (!string.IsNullOrEmpty(resolvedB))
             {
-                _readerB = _config != null ? new SerialPressureReader(_config) : new SerialPressureReader(_row, _col);
+                _readerB = _config != null
+                    ? new SerialPressureReader(_config, OrientationB)
+                    : new SerialPressureReader(_row, _col, OrientationB);
                 _readerB.OnFrame += OnFrameB;
                 _readerB.Open(resolvedB, baudRate);
             }
