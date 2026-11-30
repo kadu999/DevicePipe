@@ -46,4 +46,17 @@ namespace UnityEngine
     {
         public static bool isPlaying => true;
     }
+
+    public static class JsonUtility
+    {
+        public static T FromJson<T>(string json)
+        {
+            var options = new System.Text.Json.JsonSerializerOptions
+            {
+                IncludeFields = true,
+                PropertyNameCaseInsensitive = true,
+            };
+            return System.Text.Json.JsonSerializer.Deserialize<T>(json, options);
+        }
+    }
 }

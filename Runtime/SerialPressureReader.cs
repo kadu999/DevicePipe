@@ -115,7 +115,9 @@ namespace DevicePipe
         {
             if (_data != null && _touches == null)
             {
-                _touches = PressureAnalyzer.GetPressureInfo(_data, _config.RowCount, _config.ColCount, mode, enableFilter);
+                // PressureAnalyzer's (width, height) is (columns, rows); the
+                // protocol config stores rows/cols in the other order.
+                _touches = PressureAnalyzer.GetPressureInfo(_data, _config.ColCount, _config.RowCount, mode, enableFilter);
             }
             return _touches;
         }
@@ -124,7 +126,7 @@ namespace DevicePipe
         {
             if (_data != null && _solidPieces == null)
             {
-                var detected = PressureAnalyzer.GetPieceInfo(_data, _config.RowCount, _config.ColCount);
+                var detected = PressureAnalyzer.GetPieceInfo(_data, _config.ColCount, _config.RowCount);
                 _solidPieces = _pieceTracker.Track(detected);
             }
             return _solidPieces;
@@ -139,7 +141,8 @@ namespace DevicePipe
         {
             if (_data != null && _tShapes == null)
             {
-                _tShapes = TShapeDetector.GetTShapes(_data, _config.RowCount, _config.ColCount);
+                // TShapeDetector also takes (width, height) = (columns, rows).
+                _tShapes = TShapeDetector.GetTShapes(_data, _config.ColCount, _config.RowCount);
             }
             return _tShapes;
         }

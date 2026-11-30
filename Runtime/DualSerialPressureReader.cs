@@ -1,214 +1,347 @@
+using System;
+using System.Collections.Generic;
 using DeviceLink;
 using UnityEngine;
 
 namespace DevicePipe
 {
     /// <summary>
-    /// Wraps two SerialPressureReader instances into one merged pipeline.
-    /// When both boards are active, waits for both frames then merges side-by-side
-    /// (left + right) into a single (col*2 × row) array and fires OnFrame.
-    /// When only one board is connected, the missing side is filled with zeros.
+    /// Reads one or more pressure panels and merges them into one assembly frame.
+    ///
+    /// <para>Each panel's raw frame is still parsed by its own
+    /// <see cref="SerialPressureReader"/>; the only multi-board work happens in
+    /// <see cref="MergePanel"/>, where the raw frame is copied (and, if configured,
+    /// rotated/mirrored) into the merged matrix at the panel's grid cell.</para>
+    ///
+    /// <para>The legacy constructor keeps the old two-board side-by-side layout.
+    /// Pass a <see cref="BoardAssemblyConfig"/> (from board_scene.json or built by
+    /// hand) to run 1–4 equal-sized panels in any rectangular grid.</para>
     /// </summary>
     public class DualSerialPressureReader
     {
-        public event System.Action<int[], int, int> OnFrame;
+        public event Action<int[], int, int> OnFrame;
 
-        readonly int _row, _col;
         readonly ProtocolConfig _config;
-        int _cellCount;
-
-        SerialPressureReader _readerA;
-        SerialPressureReader _readerB;
-        bool _swapped;
-
-        int[] _dataA;
-        int[] _dataB;
-        int[] _merged;
-        int[] _zeros; // 单板模式或未就绪侧全零填充
-        int _frameCountA, _frameCountB;
-
-        PieceInfo[] _solidPieces; // per-frame cache, invalidated in Merge()
-        TShapeInfo[] _tShapes;    // per-frame cache, invalidated in Merge()
+        readonly BoardAssemblyConfig _assembly;
+        readonly BoardPanel[] _panels;
+        readonly SerialPressureReader[] _readers;
+        readonly int[][] _data;
+        readonly int[] _frameCounts;
+        readonly Dictionary<int, int> _indexBySlot = new Dictionary<int, int>();
         readonly PieceTracker _pieceTracker = new PieceTracker();
 
-        int[] Zeros => _zeros ?? (_zeros = new int[_cellCount]);
+        int[] _merged;
+        int _mergedWidth;
+        int _mergedHeight;
+        bool _swapped;
 
-        public bool IsOpen =>
-            (_readerA != null && _readerA.IsOpen) ||
-            (_readerB != null && _readerB.IsOpen);
+        PieceInfo[] _solidPieces; // per-frame cache, invalidated in Publish()
+        TShapeInfo[] _tShapes;    // per-frame cache, invalidated in Publish()
 
-        public int MergedWidth  => _col * 2;
-        public int MergedHeight => _row;
+        public bool IsOpen
+        {
+            get
+            {
+                for (int i = 0; i < _readers.Length; i++)
+                    if (_readers[i] != null && _readers[i].IsOpen) return true;
+                return false;
+            }
+        }
 
-        /// <summary>Left-side reader (respects swap).</summary>
-        public SerialPressureReader LeftReader  => _swapped ? _readerB : _readerA;
+        public int MergedWidth => _mergedWidth;
+        public int MergedHeight => _mergedHeight;
+        public int PanelCount => _panels.Length;
+        public BoardAssemblyConfig Assembly => _assembly;
 
-        /// <summary>Right-side reader (respects swap).</summary>
-        public SerialPressureReader RightReader => _swapped ? _readerA : _readerB;
+        /// <summary>Left-side reader. Only meaningful for the legacy two-panel layout.</summary>
+        public SerialPressureReader LeftReader =>
+            _panels.Length == 0 ? null : _readers[_swapped && _panels.Length == 2 ? 1 : 0];
+
+        /// <summary>Right-side reader. Only meaningful for the legacy two-panel layout.</summary>
+        public SerialPressureReader RightReader =>
+            _panels.Length < 2 ? null : _readers[_swapped ? 0 : 1];
 
         /// <summary>Raw reader A (independent of swap).</summary>
-        public SerialPressureReader ReaderA => _readerA;
+        public SerialPressureReader ReaderA => _readers.Length > 0 ? _readers[0] : null;
 
         /// <summary>Raw reader B (independent of swap).</summary>
-        public SerialPressureReader ReaderB => _readerB;
+        public SerialPressureReader ReaderB => _readers.Length > 1 ? _readers[1] : null;
+
+        public SerialPressureReader ReaderForSlot(int slot) =>
+            _indexBySlot.TryGetValue(slot, out int i) ? _readers[i] : null;
 
         public bool Swapped
         {
             get => _swapped;
-            set => _swapped = value;
+            set
+            {
+                if (_swapped == value) return;
+                _swapped = value;
+                RebuildMerged();
+            }
         }
 
+        /// <summary>Legacy two-board, side-by-side layout.</summary>
         public DualSerialPressureReader(int row, int col)
+            : this(BoardAssemblyConfig.Dual(row, col), null)
         {
-            _row = row;
-            _col = col;
-            _cellCount = row * col;
         }
 
+        /// <summary>Legacy two-board layout driven by a protocol config.</summary>
         public DualSerialPressureReader(ProtocolConfig config)
+            : this(BoardAssemblyConfig.Dual(config.RowCount, config.ColCount), config)
         {
-            _row = config.RowCount;
-            _col = config.ColCount;
-            _cellCount = _row * _col;
+        }
+
+        /// <summary>General assembly layout.</summary>
+        public DualSerialPressureReader(BoardAssemblyConfig assembly, ProtocolConfig config = null)
+        {
+            if (assembly == null) throw new ArgumentNullException(nameof(assembly));
+            assembly.Validate();
+
+            _assembly = assembly;
             _config = config;
+            _panels = assembly.Panels.ToArray();
+            _readers = new SerialPressureReader[_panels.Length];
+            _data = new int[_panels.Length][];
+            _frameCounts = new int[_panels.Length];
+            _mergedWidth = assembly.Cols;
+            _mergedHeight = assembly.Rows;
+            _merged = new int[_mergedWidth * _mergedHeight];
+
+            for (int i = 0; i < _panels.Length; i++)
+                _indexBySlot[_panels[i].Slot] = i;
         }
 
         /// <summary>
-        /// Open both ports. If a port string is null or empty, auto-detect from
-        /// available serial ports. When both are empty, assigns the last two
-        /// available ports (never the same one twice).
+        /// Open all panels. The two-port overload keeps the legacy API; any extra
+        /// panels use their configured port or auto-detect.
         /// </summary>
         public void Open(string portA, string portB, int baudRate = 460800)
         {
-            var available = SerialBridge.GetPortNames();
-
-            Debug.Log($"[DualReader] 可用串口: {(available.Length > 0 ? string.Join(", ", available) : "(无)")}");
-
-            string resolvedA = ResolvePort(portA, available, exclude: null);
-            string resolvedB = ResolvePort(portB, available, exclude: resolvedA);
-
-            // 防止两个 reader 打开同一个串口
-            if (!string.IsNullOrEmpty(resolvedA) && resolvedA == resolvedB)
-                resolvedB = null;
-
-            Debug.Log($"[DualReader] A={resolvedA ?? "(未开)"}  B={resolvedB ?? "(未开)"}");
-
-            if (!string.IsNullOrEmpty(resolvedA))
-            {
-                _readerA = _config != null ? new SerialPressureReader(_config) : new SerialPressureReader(_row, _col);
-                _readerA.OnFrame += OnFrameA;
-                _readerA.Open(resolvedA, baudRate);
-            }
-
-            if (!string.IsNullOrEmpty(resolvedB))
-            {
-                _readerB = _config != null ? new SerialPressureReader(_config) : new SerialPressureReader(_row, _col);
-                _readerB.OnFrame += OnFrameB;
-                _readerB.Open(resolvedB, baudRate);
-            }
-
-            _merged = new int[_cellCount * 2];
+            if (_panels.Length > 0) _panels[0].Port = portA;
+            if (_panels.Length > 1) _panels[1].Port = portB;
+            Open(baudRate);
         }
 
-        static string ResolvePort(string requested, string[] available, string exclude)
+        /// <summary>Open every panel, using its configured port when present.</summary>
+        public void Open(int baudRate = 460800)
         {
-            // Explicitly specified → use as-is
-            if (!string.IsNullOrEmpty(requested))
+            if (IsOpen)
+            {
+                Debug.LogWarning("[MultiReader] already open; call Close() first");
+                return;
+            }
+
+            var available = SerialBridge.GetPortNames();
+            Debug.Log($"[MultiReader] 可用串口: {(available.Length > 0 ? string.Join(", ", available) : "(无)")}");
+
+            var used = new HashSet<string>();
+            for (int i = 0; i < _panels.Length; i++)
+            {
+                var panel = _panels[i];
+                string port = ResolvePort(panel.Port, available, used);
+                if (string.IsNullOrEmpty(port))
+                {
+                    Debug.LogWarning($"[MultiReader] slot {panel.Slot}: 没有可用串口");
+                    continue;
+                }
+
+                used.Add(port);
+                var reader = new SerialPressureReader(BuildProtocol(panel));
+                int index = i;
+                reader.OnFrame += (data, w, h) => OnPanelFrame(index, data);
+                _readers[i] = reader;
+                reader.Open(port, baudRate);
+                Debug.Log($"[MultiReader] slot {panel.Slot} -> {port} ({panel.Cols}x{panel.Rows})");
+            }
+        }
+
+        static string ResolvePort(string requested, string[] available, HashSet<string> used)
+        {
+            if (!string.IsNullOrEmpty(requested) && !used.Contains(requested))
                 return requested;
 
-            // Auto-detect: pick the last available port that isn't already taken
+            // Same fallback as the old dual reader: take the last free port.
             for (int i = available.Length - 1; i >= 0; i--)
-            {
-                if (available[i] != exclude)
-                    return available[i];
-            }
+                if (!used.Contains(available[i])) return available[i];
             return null;
+        }
+
+        ProtocolConfig BuildProtocol(BoardPanel panel)
+        {
+            if (_config == null)
+            {
+                return new ProtocolConfig
+                {
+                    HeaderHex = "A55A01",
+                    BitsPerSample = 16,
+                    HeaderByteLength = 3,
+                    Checksum = ChecksumType.CRC16_Modbus,
+                    RowCount = panel.Rows,
+                    ColCount = panel.Cols,
+                    SkipChecksum = true,
+                };
+            }
+
+            // Clone per panel: RowCount/ColCount belong to this panel, and
+            // auto-detected bits must not be shared between readers.
+            return new ProtocolConfig
+            {
+                HeaderHex = _config.HeaderHex,
+                BitsPerSample = _config.BitsPerSample,
+                HeaderByteLength = _config.HeaderByteLength,
+                HeadLen = _config.HeadLen,
+                SkipChecksum = _config.SkipChecksum,
+                Checksum = _config.Checksum,
+                AutoDetectBitsPerSample = _config.AutoDetectBitsPerSample,
+                RowCount = panel.Rows,
+                ColCount = panel.Cols,
+            };
         }
 
         public void Close()
         {
-            _readerA?.Close();
-            _readerB?.Close();
-            _readerA = null;
-            _readerB = null;
-            _dataA = null;
-            _dataB = null;
+            for (int i = 0; i < _readers.Length; i++)
+            {
+                _readers[i]?.Close();
+                _readers[i] = null;
+                _data[i] = null;
+            }
         }
 
-        public void Swap() => _swapped = !_swapped;
+        public void Swap()
+        {
+            _swapped = !_swapped;
+            RebuildMerged();
+        }
+
+        /// <summary>Clear one slot's area, e.g. when its board disconnects.</summary>
+        public void ClearPanel(int slot)
+        {
+            if (!_indexBySlot.TryGetValue(slot, out int index)) return;
+            _data[index] = null;
+            if (TryGetDestination(_panels[index], out int row0, out int col0))
+            {
+                for (int r = 0; r < _panels[index].Rows; r++)
+                    Array.Clear(_merged, (row0 + r) * _mergedWidth + col0, _panels[index].Cols);
+            }
+            Publish();
+        }
 
         public PressureInfo[] GetPressureInfo(RadiusMode mode = RadiusMode.Direction, bool enableFilter = false)
         {
-            if (_merged == null) return System.Array.Empty<PressureInfo>();
-            return PressureAnalyzer.GetPressureInfo(_merged, _row, _col * 2, mode, enableFilter);
+            if (_merged == null) return Array.Empty<PressureInfo>();
+            // PressureAnalyzer's (width, height) is (merged columns, merged rows).
+            return PressureAnalyzer.GetPressureInfo(_merged, _mergedWidth, _mergedHeight, mode, enableFilter);
         }
 
         public PieceInfo[] GetPieceInfo()
         {
-            if (_merged == null) return System.Array.Empty<PieceInfo>();
+            if (_merged == null) return Array.Empty<PieceInfo>();
             if (_solidPieces == null)
             {
-                var detected = PressureAnalyzer.GetPieceInfo(_merged, _row, _col * 2);
+                var detected = PressureAnalyzer.GetPieceInfo(_merged, _mergedWidth, _mergedHeight);
                 _solidPieces = _pieceTracker.Track(detected);
             }
             return _solidPieces;
         }
 
         /// <summary>
-        /// T-shaped stamps (印章) detected in the current merged frame, with their
-        /// 4-bit id.  Cached per frame like <see cref="GetPieceInfo"/>.
-        ///
-        /// <para>Dimensions follow the merged layout built in <see cref="Merge"/>: each
-        /// group of <c>_col * 2</c> values is one row (left board then right board), so
-        /// the stride — and therefore the <c>width</c> argument — is <c>_col * 2</c>,
-        /// with <c>_row</c> groups.  This is the same pair <see cref="Merge"/> hands to
-        /// <c>OnFrame</c>.</para>
+        /// T-shaped stamps (印章) detected in the merged frame. Cached per frame,
+        /// like <see cref="GetPieceInfo"/>.
         /// </summary>
         public TShapeInfo[] GetTShapes()
         {
-            if (_merged == null) return System.Array.Empty<TShapeInfo>();
+            if (_merged == null) return Array.Empty<TShapeInfo>();
             if (_tShapes == null)
-            {
-                _tShapes = TShapeDetector.GetTShapes(_merged, _col * 2, _row);
-            }
+                _tShapes = TShapeDetector.GetTShapes(_merged, _mergedWidth, _mergedHeight);
             return _tShapes;
         }
 
-        void OnFrameA(int[] data, int w, int h)
+        void OnPanelFrame(int index, int[] data)
         {
-            if (++_frameCountA == 1)
-                Debug.Log($"[DualReader] A 首帧到达  len={data.Length}  cellCount={_cellCount}  readerB={_readerB != null}");
+            var panel = _panels[index];
+            if (++_frameCounts[index] == 1)
+                Debug.Log($"[MultiReader] slot {panel.Slot} 首帧到达 len={data.Length} expected={panel.Rows * panel.Cols}");
 
-            _dataA = data;
-            int[] right = _readerB != null ? (_dataB ?? Zeros) : Zeros;
-            Merge(_dataA, right);
-        }
-
-        void OnFrameB(int[] data, int w, int h)
-        {
-            if (++_frameCountB == 1)
-                Debug.Log($"[DualReader] B 首帧到达  len={data.Length}  cellCount={_cellCount}  readerA={_readerA != null}");
-
-            _dataB = data;
-            int[] left = _readerA != null ? (_dataA ?? Zeros) : Zeros;
-            Merge(left, _dataB);
-        }
-
-        void Merge(int[] dataA, int[] dataB)
-        {
-            int[] left  = _swapped ? dataB : dataA;
-            int[] right = _swapped ? dataA : dataB;
-
-            // Row-major interleave: each output row = left_row + right_row.
-            int outH = _col * 2;
-            int outW = _row;
-            for (int r = 0, s = 0, d = 0; r < outW; r++, s += _col, d += outH)
+            if (data == null || data.Length != panel.Rows * panel.Cols)
             {
-                System.Array.Copy(left,  s, _merged, d,          _col);
-                System.Array.Copy(right, s, _merged, d + _col,   _col);
+                Debug.LogWarning(
+                    $"[MultiReader] slot {panel.Slot} 帧长度 {data?.Length ?? 0} 与配置 " +
+                    $"{panel.Cols}x{panel.Rows}={panel.Rows * panel.Cols} 不一致，丢弃");
+                return;
             }
 
-            OnFrame?.Invoke(_merged, outW, outH); // width, height
+            _data[index] = data;
+            MergePanel(index);
+        }
+
+        void MergePanel(int index)
+        {
+            if (!MergePanelInto(index)) return;
+            Publish();
+        }
+
+        bool MergePanelInto(int index)
+        {
+            var panel = _panels[index];
+            var data = _data[index];
+            if (data == null) return false;
+            if (!TryGetDestination(panel, out int row0, out int col0)) return false;
+
+            var map = panel.SourceMap;
+            for (int r = 0; r < panel.Rows; r++)
+            {
+                int dst = (row0 + r) * _mergedWidth + col0;
+                int src = r * panel.Cols;
+                if (map == null)
+                {
+                    Array.Copy(data, src, _merged, dst, panel.Cols);
+                }
+                else
+                {
+                    for (int c = 0; c < panel.Cols; c++)
+                        _merged[dst + c] = data[map[src + c]];
+                }
+            }
+            return true;
+        }
+
+        bool TryGetDestination(BoardPanel panel, out int row0, out int col0)
+        {
+            int gridCol = panel.GridCol;
+            // Legacy swap only applies to the two-panel, one-row layout.
+            if (_swapped && _panels.Length == 2 && _assembly.PanelRows == 1)
+                gridCol = (_assembly.PanelCols - 1) - panel.GridCol;
+
+            row0 = panel.GridRow * panel.Rows;
+            col0 = gridCol * panel.Cols;
+            if (row0 < 0 || col0 < 0 ||
+                row0 + panel.Rows > _mergedHeight ||
+                col0 + panel.Cols > _mergedWidth)
+            {
+                Debug.LogError(
+                    $"[MultiReader] slot {panel.Slot} 目标区域超出合并矩阵 " +
+                    $"{_mergedWidth}x{_mergedHeight}");
+                return false;
+            }
+            return true;
+        }
+
+        void RebuildMerged()
+        {
+            if (_merged == null) return;
+            Array.Clear(_merged, 0, _merged.Length);
+            for (int i = 0; i < _panels.Length; i++) MergePanelInto(i);
+            Publish();
+        }
+
+        void Publish()
+        {
+            // Keep the existing (height, width) event convention so QuickTest2
+            // and other consumers do not need to change.
+            OnFrame?.Invoke(_merged, _mergedHeight, _mergedWidth);
             _solidPieces = null;
             _tShapes = null;
         }
