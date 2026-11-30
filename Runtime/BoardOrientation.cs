@@ -130,13 +130,15 @@ namespace DevicePipe
             return map;
         }
 
-        /// <summary>Reorders a frame through a map produced by <see cref="BuildMap"/>.</summary>
-        public static int[] Apply(int[] source, int[] map)
+        /// <summary>
+        /// Reorders <paramref name="source"/> through <paramref name="map"/> into
+        /// <paramref name="destination"/>. Callers reuse the destination, so it is
+        /// only valid until the next frame is produced.
+        /// </summary>
+        public static void Apply(int[] source, int[] map, int[] destination)
         {
-            var result = new int[map.Length];
             for (int i = 0; i < map.Length; i++)
-                result[i] = source[map[i]];
-            return result;
+                destination[i] = source[map[i]];
         }
     }
 }

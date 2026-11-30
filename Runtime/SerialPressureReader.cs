@@ -8,7 +8,12 @@ namespace DevicePipe
     ///
     /// <para>Frames are published already oriented: <see cref="Orientation"/> is
     /// applied in <c>UpdateData</c>, so <see cref="OnFrame"/> and every Get*Info()
-    /// result use upright coordinates. Identity is a zero-copy fast path.</para>
+    /// result use upright coordinates.</para>
+    ///
+    /// <para><see cref="BoardOrientation.Identity"/> forwards the decoder's
+    /// per-frame array (zero-copy). Any other orientation reuses one scratch
+    /// buffer, so that array is overwritten by the next frame — copy it if it
+    /// must outlive the callback.</para>
     /// </summary>
     public class SerialPressureReader
     {
@@ -20,6 +25,7 @@ namespace DevicePipe
         BitsPerSampleDetector _detector;
         BoardOrientation _orientation;
         int[] _sourceMap;
+        int[] _oriented; // reusable rotation buffer, valid until the next frame
 
         int[] _data;
         PressureInfo[] _touches;
@@ -144,10 +150,19 @@ namespace DevicePipe
             if (_sourceMap != null && data != null)
             {
                 if (data.Length == _sourceMap.Length)
-                    data = BoardOrientations.Apply(data, _sourceMap);
+                {
+                    // One buffer per reader: the published array is overwritten by
+                    // the next frame, matching DualSerialPressureReader's _merged.
+                    if (_oriented == null || _oriented.Length != data.Length)
+                        _oriented = new int[data.Length];
+                    BoardOrientations.Apply(data, _sourceMap, _oriented);
+                    data = _oriented;
+                }
                 else
+                {
                     Debug.LogWarning(
                         $"[SerialPressureReader] 帧长度 {data.Length} 与朝向表 {_sourceMap.Length} 不一致，跳过旋转");
+                }
             }
 
             _data = data;

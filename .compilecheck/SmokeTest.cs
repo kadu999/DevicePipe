@@ -108,6 +108,16 @@ static class SmokeTest
         UpdateFrame(oriented, new[] { 1, 2, 3, 4 });
         Check(Ints(orientedFrame, 2, 1, 4, 3), "switch to mirror → [2,1,4,3]");
 
+        var reused = new SerialPressureReader(
+            new ProtocolConfig { RowCount = 2, ColCount = 2 }, BoardOrientation.Rotate90);
+        int[] first = null, second = null;
+        int seen = 0;
+        reused.OnFrame += (data, w, h) => { if (seen++ == 0) first = data; else second = data; };
+        UpdateFrame(reused, new[] { 1, 2, 3, 4 });
+        UpdateFrame(reused, new[] { 4, 3, 2, 1 });
+        Check(ReferenceEquals(first, second) && Ints(second, 2, 4, 1, 3),
+            "rotated frames reuse one buffer");
+
         oriented.Orientation = BoardOrientation.Identity;
         var identityInput = new[] { 1, 2, 3, 4 };
         int[] identityOutput = null;
