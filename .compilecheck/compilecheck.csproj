@@ -19,5 +19,6 @@
     <Compile Include="SmokeTest.cs" />
     <Compile Include="TShapeTest.cs" />
     <Compile Include="V21ProtocolTest.cs" />
+    <Compile Include="PressureTouchDetectorTest.cs" />
   </ItemGroup>
 </Project>

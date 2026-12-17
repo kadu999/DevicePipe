@@ -143,6 +143,9 @@ static class SmokeTest
         // ── Test 9: dual protocol decoding (legacy + V2.1) ──
         _failures += V21ProtocolTest.Run();
 
+        // ── Test 10: nlapp-ported touch detector ──
+        _failures += PressureTouchDetectorTest.Run();
+
         Console.WriteLine(_failures == 0 ? "ALL TESTS PASSED" : $"{_failures} TEST(S) FAILED");
         return _failures == 0 ? 0 : 1;
     }
