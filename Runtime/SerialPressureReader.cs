@@ -120,9 +120,21 @@ namespace DevicePipe
 
                 if (_detector.DetectedBits > 0)
                 {
-                    _config.BitsPerSample = _detector.DetectedBits;
-                    Debug.Log($"[SerialPressureReader] auto-detected {_detector.DetectedBits}-bit");
+                    var detector = _detector;
                     _detector = null;
+                    _config.BitsPerSample = detector.DetectedBits;
+                    Debug.Log($"[SerialPressureReader] auto-detected {detector.DetectedBits}-bit");
+
+                    // Forward the buffered bytes from the detected header onward so
+                    // the frame decoder (which also selects the protocol by header)
+                    // sees the complete start of the stream.
+                    int remaining = detector.RemainingAfter(detector.MatchPosition);
+                    if (remaining > 0)
+                    {
+                        var buffered = new byte[remaining];
+                        detector.CopyRemaining(detector.MatchPosition, buffered, 0);
+                        _decoder?.Feed(buffered, 0, buffered.Length);
+                    }
                 }
             }
             else

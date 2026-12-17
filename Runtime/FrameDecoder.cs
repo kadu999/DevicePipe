@@ -9,6 +9,11 @@ namespace DevicePipe
     /// <summary>
     /// Parses a byte stream into protocol frames.
     /// Multi-frame batch decode — one Feed() call processes ALL complete frames in the buffer.
+    ///
+    /// Two pressure-panel protocols are recognized by their 3-byte header marker:
+    ///   A5 5A 01 — legacy fixed frame (configured by <see cref="ProtocolConfig"/>);
+    ///   A5 5A 21 — V2.1 frame (10-byte header with header CRC, payload CRC,
+    ///               8-bit raw or sparse pressure matrix, non-pressure frames ignored).
     /// </summary>
     public class FrameDecoder
     {
@@ -171,12 +176,13 @@ namespace DevicePipe
         }
 
         // ── Scratch buffers ──
-        // _readBuf: sized for a full 100×100@16bit frame ~20KB + head + checksum
-        byte[] _readBuf = new byte[23040];
+        // Large enough for any frame the ring buffer can hold (e.g. 100×200 8-bit V2.1
+        // raw frame is ~20 KB, 100×100@16bit legacy frame ~20 KB).
+        byte[] _readBuf = new byte[230400];
         // _scanBuf: smaller buffer for header scanning — avoids per-byte lock calls
         byte[] _scanBuf = new byte[4096];
 
-        // ── Frame format constants (A55A01 protocol) ──
+        // ── Frame format constants (A55A01 legacy protocol) ──
         // Byte layout: [A5][5A][01] [len_lo][len_hi] [gap] [data...] [checksum...]
         // header=3, length_field=2, gap=1 → HeadLen=6
         const int HEADER_A5 = 0;
@@ -185,32 +191,58 @@ namespace DevicePipe
         const int LEN_LO    = 3;
         const int LEN_HI    = 4;
 
+        // ── Frame format constants (A55A21 V2.1 protocol) ──
+        // [A5][5A][21][msg_id][board_id][data_type][frame_len_lo][frame_len_hi]
+        // [reserved][header_crc] [payload...] [payload_crc_lo][payload_crc_hi]
+        // frame_len = 10-byte header + payload (excluding trailing 2-byte CRC).
+        const int VERSION_LEGACY = 0x01;
+        const int VERSION_V21 = 0x21;
+        const int V21_HEADER_LEN = 10;
+        const int V21_PRESSURE_HEADER_LEN = 6; // frame_seq(u16) + timestamp_ms(u32)
+        const int V21_CRC_LEN = 2;
+        const int V21_MSG_PRESSURE = 0x01;
+        const int V21_DATA_RAW = 0x01;
+        const int V21_DATA_SPARSE = 0x02;
+
+        static ushort ReadLe16(byte[] data, int offset) =>
+            (ushort)(data[offset] | (data[offset + 1] << 8));
+
+        static ushort Crc16Modbus(byte[] data, int offset, int length)
+        {
+            ushort crc = 0xFFFF;
+            int end = offset + length;
+            for (int i = offset; i < end; i++)
+                crc = (ushort)((crc >> 8) ^ _crc16Table[(crc ^ data[i]) & 0xFF]);
+            return crc;
+        }
+
         /// <summary>
         /// Decode ALL complete frames currently in the ring buffer.
         /// Loops until no more full frames are available, minimizing per-frame lock overhead.
+        /// Protocol version is selected per frame from the A5 5A nn header marker.
         /// </summary>
         void TryDecode()
         {
             int checksumLen = ChecksumLen();
-            int minDataBytes = _config.RowCount * _config.ColCount * (_config.BitsPerSample / 8);
-            int minTotalBytes = _config.HeadLen + minDataBytes + checksumLen;
 
-            while (_buffer.Count >= minTotalBytes)
+            while (_buffer.Count >= 3)
             {
                 // ── Phase 1: Peek header region ──
                 int peekLen = Math.Min(_buffer.Count, _scanBuf.Length);
                 _buffer.ReadBatch(_scanBuf, 0, peekLen);
 
-                // ── Phase 2: Find A5 5A 01 header ──
+                // ── Phase 2: Find A5 5A 01 or A5 5A 21 header ──
                 int headerPos = -1;
+                int version = 0;
                 int scanEnd = peekLen - 2;
                 for (int i = 0; i < scanEnd; i++)
                 {
-                    if (_scanBuf[i] == 0xA5 && _scanBuf[i + 1] == 0x5A && _scanBuf[i + 2] == 0x01)
-                    {
-                        headerPos = i;
-                        break;
-                    }
+                    if (_scanBuf[i] != 0xA5 || _scanBuf[i + 1] != 0x5A) continue;
+                    int v = _scanBuf[i + 2];
+                    if (v != VERSION_LEGACY && v != VERSION_V21) continue;
+                    headerPos = i;
+                    version = v;
+                    break;
                 }
 
                 if (headerPos < 0)
@@ -229,8 +261,15 @@ namespace DevicePipe
                     continue;
                 }
 
-                // ── Phase 3: Header at position 0 — parse frame length ──
-                // _scanBuf[0..4] is valid (we confirmed peekLen >= 5 via minTotalBytes)
+                if (version == VERSION_V21)
+                {
+                    // false = incomplete frame left buffered; stop until more bytes arrive.
+                    if (!TryDecodeV21()) return;
+                    continue;
+                }
+
+                // ── Phase 3 (legacy): Header at position 0 — parse frame length ──
+                if (peekLen < 5) return; // need length field
                 int rawLen = _scanBuf[LEN_LO] + _scanBuf[LEN_HI] * 256;
                 int dataBytes = rawLen - _config.HeadLen;
                 if (dataBytes <= 0)
@@ -258,6 +297,151 @@ namespace DevicePipe
                 // ── Phase 6: Discard consumed frame, loop for next ──
                 _buffer.Discard(frameByteLen);
             }
+        }
+
+        /// <summary>
+        /// Decode one V2.1 frame whose A5 5A 21 header is at buffer offset 0.
+        /// Returns false when the frame is incomplete and must wait for more bytes;
+        /// returns true after consuming a frame or skipping bad bytes (caller loops).
+        /// </summary>
+        bool TryDecodeV21()
+        {
+            if (_buffer.Count < V21_HEADER_LEN) return false; // incomplete header
+
+            // _scanBuf was refreshed by TryDecode; peekLen >= V21_HEADER_LEN here.
+            if ((Crc16Modbus(_scanBuf, 0, 9) & 0xFF) != _scanBuf[9])
+            {
+                // Invalid header CRC: skip one byte and resync.
+                _badFrames++;
+                _buffer.Discard(1);
+                return true;
+            }
+
+            int length = ReadLe16(_scanBuf, 6);
+            if (length < V21_HEADER_LEN)
+            {
+                _buffer.Discard(1);
+                return true;
+            }
+            int frameByteLen = length + V21_CRC_LEN;
+            if (frameByteLen <= 0 || frameByteLen > _readBuf.Length)
+            {
+                _buffer.Discard(1);
+                return true;
+            }
+            if (_buffer.Count < frameByteLen)
+                return false; // incomplete frame — wait for more bytes
+
+            _buffer.ReadBatch(_readBuf, 0, frameByteLen);
+
+            int payloadBytes = length - V21_HEADER_LEN;
+            ushort storedCrc = ReadLe16(_readBuf, length);
+            if (Crc16Modbus(_readBuf, V21_HEADER_LEN, payloadBytes) != storedCrc)
+            {
+                // Invalid payload CRC: skip one byte and resync.
+                _badFrames++;
+                _buffer.Discard(1);
+                return true;
+            }
+
+            ProcessV21Frame(length);
+            _buffer.Discard(frameByteLen);
+            return true;
+        }
+
+        /// <summary>Decode the validated payload of one V2.1 frame sitting in _readBuf.</summary>
+        void ProcessV21Frame(int length)
+        {
+            int payloadBytes = length - V21_HEADER_LEN;
+
+            // Control/status frames are valid but not pressure samples — consume and ignore.
+            if (_readBuf[3] != V21_MSG_PRESSURE)
+                return;
+
+            int total = _config.RowCount * _config.ColCount;
+            if (total <= 0 || payloadBytes < V21_PRESSURE_HEADER_LEN)
+            {
+                _badFrames++;
+                return;
+            }
+
+            int dataType = _readBuf[5];
+            int dataStart = V21_HEADER_LEN + V21_PRESSURE_HEADER_LEN;
+            int dataBytes = payloadBytes - V21_PRESSURE_HEADER_LEN;
+            int[] result = new int[total];
+            bool valid = true;
+
+            if (dataType == V21_DATA_RAW)
+            {
+                if (dataBytes != total)
+                {
+                    valid = false;
+                }
+                else
+                {
+                    for (int i = 0; i < total; i++)
+                        result[i] = _readBuf[dataStart + i];
+                }
+            }
+            else if (dataType == V21_DATA_SPARSE)
+            {
+                // Sparse data is zero-filled first, then overlaid with runs:
+                // [seg_len(u16 LE)][offset(u16 LE)][values...], offset in matrix bytes.
+                int pos = dataStart;
+                int end = V21_HEADER_LEN + payloadBytes;
+                while (pos < end)
+                {
+                    if (pos + 4 > end)
+                    {
+                        valid = false;
+                        break;
+                    }
+                    int run = ReadLe16(_readBuf, pos);
+                    int offset = ReadLe16(_readBuf, pos + 2);
+                    pos += 4;
+                    if (run > end - pos || offset > total || run > total - offset)
+                    {
+                        valid = false;
+                        break;
+                    }
+                    for (int i = 0; i < run; i++)
+                        result[offset + i] = _readBuf[pos + i];
+                    pos += run;
+                }
+            }
+            else
+            {
+                valid = false;
+            }
+
+            if (!valid)
+            {
+                // Header/payload CRC matched, so consume the whole frame but emit nothing.
+                _badFrames++;
+                return;
+            }
+
+            // V2.1 frames deliver rows in the opposite order from what the existing
+            // DevicePipe consumers (legacy A5 5A 01 orientation maps, board tiling and
+            // PressureAnalyzer) expect. Normalize here so downstream code stays
+            // protocol-agnostic. (nlapp does not flip because it consumes V2.1
+            // coordinates directly.)
+            int rows = _config.RowCount;
+            int cols = _config.ColCount;
+            for (int topRow = 0, bottomRow = rows - 1; topRow < bottomRow; topRow++, bottomRow--)
+            {
+                int top = topRow * cols;
+                int bottom = bottomRow * cols;
+                for (int col = 0; col < cols; col++)
+                {
+                    int tmp = result[top + col];
+                    result[top + col] = result[bottom + col];
+                    result[bottom + col] = tmp;
+                }
+            }
+
+            _parsedFrames++;
+            EnqueueFrame(result, System.Diagnostics.Stopwatch.GetTimestamp());
         }
 
         /// <summary>Process one complete frame sitting in _readBuf[0..frameByteLen-1].</summary>
@@ -296,8 +480,12 @@ namespace DevicePipe
                 }
             }
 
-            // ── Enqueue with backpressure ──
-            // If main thread can't keep up, drop oldest frames rather than grow unbounded.
+            EnqueueFrame(result, parseTick);
+        }
+
+        /// <summary>Enqueue with backpressure: drop oldest frames if main thread can't keep up.</summary>
+        void EnqueueFrame(int[] result, long parseTick)
+        {
             while (_frameQueue.Count >= MaxQueueSize)
             {
                 _frameQueue.TryDequeue(out _);

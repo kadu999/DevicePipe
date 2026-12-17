@@ -140,6 +140,9 @@ static class SmokeTest
         // ── Test 8: ported T-shape (stamp) recogniser ──
         _failures += TShapeTest.Run();
 
+        // ── Test 9: dual protocol decoding (legacy + V2.1) ──
+        _failures += V21ProtocolTest.Run();
+
         Console.WriteLine(_failures == 0 ? "ALL TESTS PASSED" : $"{_failures} TEST(S) FAILED");
         return _failures == 0 ? 0 : 1;
     }
