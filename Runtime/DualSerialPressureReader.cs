@@ -30,7 +30,9 @@ namespace DevicePipe
 
         PieceInfo[] _solidPieces; // per-frame cache, invalidated in Merge()
         TShapeInfo[] _tShapes;    // per-frame cache, invalidated in Merge()
+        TouchPoint[] _touchPoints; // per-frame cache, invalidated in Merge()
         readonly PieceTracker _pieceTracker = new PieceTracker();
+        readonly PressureTouchDetector _touchDetector = new PressureTouchDetector();
 
         int[] Zeros => _zeros ?? (_zeros = new int[_cellCount]);
 
@@ -160,6 +162,20 @@ namespace DevicePipe
             return PressureAnalyzer.GetPressureInfo(_merged, _row, _col * 2, mode, enableFilter);
         }
 
+        /// <summary>
+        /// Sub-cell touch points from the ported nlapp pressure-touch detector,
+        /// computed on the merged frame and cached per frame.
+        /// </summary>
+        public TouchPoint[] GetTouchPoints()
+        {
+            if (_merged == null) return System.Array.Empty<TouchPoint>();
+            if (_touchPoints == null)
+            {
+                _touchPoints = _touchDetector.Detect(_merged, _row, _col * 2);
+            }
+            return _touchPoints;
+        }
+
         public PieceInfo[] GetPieceInfo()
         {
             if (_merged == null) return System.Array.Empty<PieceInfo>();
@@ -228,6 +244,7 @@ namespace DevicePipe
             OnFrame?.Invoke(_merged, outW, outH); // width, height
             _solidPieces = null;
             _tShapes = null;
+            _touchPoints = null;
         }
     }
 }

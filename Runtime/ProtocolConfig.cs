@@ -7,7 +7,12 @@ namespace DevicePipe
         CRC32_Mpeg2
     }
 
-    /// <summary>Protocol frame configuration.</summary>
+    /// <summary>
+    /// Protocol frame configuration for the legacy A5 5A 01 protocol.
+    /// V2.1 (A5 5A 21) frames are detected automatically by FrameDecoder and only
+    /// use <see cref="RowCount"/>/<see cref="ColCount"/> from this config; their
+    /// CRC, 8-bit depth and header layout are fixed by the protocol.
+    /// </summary>
     public class ProtocolConfig
     {
         /// <summary>Frame header as hex, e.g. "A55A01"</summary>

@@ -72,9 +72,22 @@ namespace DevicePipe
 
         bool Scan()
         {
-            for (int i = 0; i <= _buf.Count - _hdrLen - 2; i++)
+            int legacyLimit = _buf.Count - _hdrLen - 2;
+            int v21Limit = _buf.Count - 3;
+            int limit = System.Math.Max(legacyLimit, v21Limit);
+            for (int i = 0; i <= limit; i++)
             {
-                if (!MatchHeader(i)) continue;
+                // V2.1 pressure frames have a fixed A5 5A 21 header and fixed 8-bit data.
+                if (i <= v21Limit && _buf[i] == 0xA5 && _buf[i + 1] == 0x5A && _buf[i + 2] == 0x21)
+                {
+                    _detectedBits = 8;
+                    _matchPos = i;
+                    _frameLenField = 0;
+                    _done = true;
+                    return true;
+                }
+
+                if (i > legacyLimit || !MatchHeader(i)) continue;
 
                 int frameLenField = _buf[i + _hdrLen] + (_buf[i + _hdrLen + 1] << 8);
                 int bits = InferBits(frameLenField, _samples, _hdrLen);

@@ -29,9 +29,11 @@ namespace DevicePipe
 
         int[] _data;
         PressureInfo[] _touches;
+        TouchPoint[] _touchPoints;
         PieceInfo[] _solidPieces;
         TShapeInfo[] _tShapes;
         readonly PieceTracker _pieceTracker = new PieceTracker();
+        readonly PressureTouchDetector _touchDetector = new PressureTouchDetector();
 
         public bool IsOpen => _bridge != null && _bridge.IsOpen;
 
@@ -49,6 +51,7 @@ namespace DevicePipe
                 // Cached data belongs to the previous coordinate frame.
                 _data = null;
                 _touches = null;
+                _touchPoints = null;
                 _solidPieces = null;
                 _tShapes = null;
                 _pieceTracker.Reset();
@@ -120,9 +123,21 @@ namespace DevicePipe
 
                 if (_detector.DetectedBits > 0)
                 {
-                    _config.BitsPerSample = _detector.DetectedBits;
-                    Debug.Log($"[SerialPressureReader] auto-detected {_detector.DetectedBits}-bit");
+                    var detector = _detector;
                     _detector = null;
+                    _config.BitsPerSample = detector.DetectedBits;
+                    Debug.Log($"[SerialPressureReader] auto-detected {detector.DetectedBits}-bit");
+
+                    // Forward the buffered bytes from the detected header onward so
+                    // the frame decoder (which also selects the protocol by header)
+                    // sees the complete start of the stream.
+                    int remaining = detector.RemainingAfter(detector.MatchPosition);
+                    if (remaining > 0)
+                    {
+                        var buffered = new byte[remaining];
+                        detector.CopyRemaining(detector.MatchPosition, buffered, 0);
+                        _decoder?.Feed(buffered, 0, buffered.Length);
+                    }
                 }
             }
             else
@@ -167,6 +182,7 @@ namespace DevicePipe
 
             _data = data;
             _touches = null;
+            _touchPoints = null;
             _solidPieces = null;
             _tShapes = null;
             OnFrame?.Invoke(data, _config.RowCount, _config.ColCount);
@@ -179,6 +195,20 @@ namespace DevicePipe
                 _touches = PressureAnalyzer.GetPressureInfo(_data, _config.RowCount, _config.ColCount, mode, enableFilter);
             }
             return _touches;
+        }
+
+        /// <summary>
+        /// Sub-cell touch points from the ported nlapp pressure-touch detector
+        /// (Gaussian blur → local maxima → connected-peak reduction → pressure-bridge
+        /// merge → filters → weighted centroid). Cached per frame.
+        /// </summary>
+        public TouchPoint[] GetTouchPoints()
+        {
+            if (_data != null && _touchPoints == null)
+            {
+                _touchPoints = _touchDetector.Detect(_data, _config.RowCount, _config.ColCount);
+            }
+            return _touchPoints;
         }
 
         public PieceInfo[] GetPieceInfo()
